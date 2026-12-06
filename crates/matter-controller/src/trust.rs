@@ -50,23 +50,43 @@ impl AttestationTrust {
     ///
     /// Returns [`Error::Trust`] if a directory cannot be read or a certificate
     /// fails to parse.
-    pub fn from_dirs(paa_dir: &Path, cd_dir: &Path) -> Result<Self, Error> {
+    /// Build the trust store from ONE OR MORE PAA directories plus a CD root
+    /// directory.
+    ///
+    /// A real deployment needs both at once: the CSA *development* PAAs verify
+    /// test-DAC devices (the vendored rs-matter accessory ships one), while
+    /// production devices carry DACs signed by their vendor's production PAA.
+    /// A single directory cannot hold both roles cleanly, so callers pass a
+    /// list and every `.der` in every directory is admitted.
+    ///
+    /// # Errors
+    /// Same as [`Self::from_dirs`], with the failing directory named.
+    pub fn from_paa_dirs(paa_dirs: &[std::path::PathBuf], cd_dir: &Path) -> Result<Self, Error> {
         let mut paa = PaaTrustStore::empty();
-        for entry in
-            std::fs::read_dir(paa_dir).map_err(|e| Error::Trust(format!("paa dir: {e}")))?
-        {
-            let path = entry
-                .map_err(|e| Error::Trust(format!("paa entry: {e}")))?
-                .path();
-            if path.extension().and_then(|x| x.to_str()) != Some("der") {
-                continue;
+        for dir in paa_dirs {
+            let entries = std::fs::read_dir(dir)
+                .map_err(|e| Error::Trust(format!("paa dir {}: {e}", dir.display())))?;
+            for entry in entries {
+                let path = entry
+                    .map_err(|e| Error::Trust(format!("paa entry: {e}")))?
+                    .path();
+                if path.extension().and_then(|x| x.to_str()) != Some("der") {
+                    continue;
+                }
+                let der =
+                    std::fs::read(&path).map_err(|e| Error::Trust(format!("paa read: {e}")))?;
+                let cert = matter_commissioning::Paa::from_der(&der)
+                    .map_err(|e| Error::Trust(format!("paa parse {}: {e:?}", path.display())))?;
+                paa.add(cert);
             }
-            let der = std::fs::read(&path).map_err(|e| Error::Trust(format!("paa read: {e}")))?;
-            let cert = matter_commissioning::Paa::from_der(&der)
-                .map_err(|e| Error::Trust(format!("paa parse {}: {e:?}", path.display())))?;
-            paa.add(cert);
         }
 
+        // The CD half is shared with `from_dirs` via the internal helper.
+        Self::from_paa_and_cd(paa, cd_dir)
+    }
+
+    /// CD-root half shared by [`Self::from_dirs`] and [`Self::from_paa_dirs`].
+    fn from_paa_and_cd(paa: PaaTrustStore, cd_dir: &Path) -> Result<Self, Error> {
         let mut cd_ders: Vec<Vec<u8>> = Vec::new();
         if cd_dir.is_dir() {
             for entry in
@@ -89,6 +109,33 @@ impl AttestationTrust {
             .map_err(|e| Error::Trust(format!("cd parse: {e:?}")))?;
 
         Ok(Self { paa, cd })
+    }
+
+    /// Build the trust store from a single PAA directory plus a CD root
+    /// directory (see [`Self::from_paa_dirs`] for the multi-directory form).
+    ///
+    /// # Errors
+    /// - [`Error::Trust`] when the PAA directory cannot be read or a `.der`
+    ///   fails to parse.
+    /// - [`Error::Trust`] when the CD roots cannot be read or parsed.
+    pub fn from_dirs(paa_dir: &Path, cd_dir: &Path) -> Result<Self, Error> {
+        let mut paa = PaaTrustStore::empty();
+        for entry in
+            std::fs::read_dir(paa_dir).map_err(|e| Error::Trust(format!("paa dir: {e}")))?
+        {
+            let path = entry
+                .map_err(|e| Error::Trust(format!("paa entry: {e}")))?
+                .path();
+            if path.extension().and_then(|x| x.to_str()) != Some("der") {
+                continue;
+            }
+            let der = std::fs::read(&path).map_err(|e| Error::Trust(format!("paa read: {e}")))?;
+            let cert = matter_commissioning::Paa::from_der(&der)
+                .map_err(|e| Error::Trust(format!("paa parse {}: {e:?}", path.display())))?;
+            paa.add(cert);
+        }
+
+        Self::from_paa_and_cd(paa, cd_dir)
     }
 }
 
